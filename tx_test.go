@@ -643,3 +643,217 @@ func TestTxSendBatchClosed(t *testing.T) {
 	_, err = br.Query()
 	require.Error(t, err)
 }
+
+// TestBeginTxLazy_PipelinesBeginIntoFirstBatch verifies that with TxOptions.Lazy the first SendBatch carries the BEGIN
+// statement as its first queued query, so BEGIN and the user's first query travel in a single network round-trip. Uses
+// the BatchTracer to observe the actual on-the-wire shape.
+func TestBeginTxLazy_PipelinesBeginIntoFirstBatch(t *testing.T) {
+	t.Parallel()
+
+	var batchedSQLs []string
+	tracer := &testTracer{
+		traceBatchQuery: func(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchQueryData) {
+			batchedSQLs = append(batchedSQLs, data.SQL)
+		},
+	}
+
+	ctr := defaultConnTestRunner
+	ctr.CreateConfig = func(ctx context.Context, t testing.TB) *pgx.ConnConfig {
+		config := defaultConnTestRunner.CreateConfig(ctx, t)
+		config.Tracer = tracer
+		return config
+	}
+
+	pgxtest.RunWithQueryExecModes(context.Background(), t, ctr, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		batchedSQLs = nil
+
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, Lazy: true})
+		require.NoError(t, err)
+		defer tx.Rollback(ctx)
+
+		batch := &pgx.Batch{}
+		batch.Queue("select 1")
+		batch.Queue("select 2")
+
+		err = tx.SendBatch(ctx, batch).Close()
+		require.NoError(t, err)
+
+		require.Len(t, batchedSQLs, 3, "expected BEGIN + 2 user queries in a single batch")
+		require.Equal(t, "begin isolation level serializable", batchedSQLs[0])
+		require.Equal(t, "select 1", batchedSQLs[1])
+		require.Equal(t, "select 2", batchedSQLs[2])
+
+		require.NoError(t, tx.Commit(ctx))
+	})
+}
+
+// TestBeginTxLazy_FirstExecSendsBeginInline verifies that on the Exec path (no batch) BEGIN is sent as a standalone
+// statement immediately before the user's first Exec. Subsequent operations do not re-send BEGIN.
+func TestBeginTxLazy_FirstExecSendsBeginInline(t *testing.T) {
+	t.Parallel()
+
+	var execSQLs []string
+	tracer := &testTracer{
+		traceQueryStart: func(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+			execSQLs = append(execSQLs, data.SQL)
+			return ctx
+		},
+	}
+
+	ctr := defaultConnTestRunner
+	ctr.CreateConfig = func(ctx context.Context, t testing.TB) *pgx.ConnConfig {
+		config := defaultConnTestRunner.CreateConfig(ctx, t)
+		config.Tracer = tracer
+		return config
+	}
+
+	pgxtest.RunWithQueryExecModes(context.Background(), t, ctr, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		execSQLs = nil
+
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, Lazy: true})
+		require.NoError(t, err)
+		defer tx.Rollback(ctx)
+
+		// First operation triggers the inline BEGIN.
+		_, err = tx.Exec(ctx, "select 1")
+		require.NoError(t, err)
+		require.Equal(t, []string{"begin isolation level serializable", "select 1"}, execSQLs[:2])
+
+		// Subsequent operations do not re-send BEGIN.
+		execSQLs = nil
+		_, err = tx.Exec(ctx, "select 2")
+		require.NoError(t, err)
+		require.Equal(t, []string{"select 2"}, execSQLs)
+
+		require.NoError(t, tx.Commit(ctx))
+	})
+}
+
+// TestBeginTxLazy_NoOpCommitSkipsServerRoundTrip verifies that Lazy=true followed by Commit without any operation
+// closes the Tx locally without sending BEGIN or COMMIT to the server. This is a strict improvement over the eager
+// path (which pays BEGIN+COMMIT round-trips for the no-op case).
+func TestBeginTxLazy_NoOpCommitSkipsServerRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	var execSQLs []string
+	tracer := &testTracer{
+		traceQueryStart: func(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+			execSQLs = append(execSQLs, data.SQL)
+			return ctx
+		},
+	}
+
+	ctr := defaultConnTestRunner
+	ctr.CreateConfig = func(ctx context.Context, t testing.TB) *pgx.ConnConfig {
+		config := defaultConnTestRunner.CreateConfig(ctx, t)
+		config.Tracer = tracer
+		return config
+	}
+
+	pgxtest.RunWithQueryExecModes(context.Background(), t, ctr, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		execSQLs = nil
+
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, Lazy: true})
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit(ctx))
+
+		require.Empty(t, execSQLs, "expected zero server-side statements; got %v", execSQLs)
+
+		// Connection must still be usable after the no-op tx.
+		var n int
+		require.NoError(t, conn.QueryRow(ctx, "select 1").Scan(&n))
+		require.Equal(t, 1, n)
+	})
+}
+
+// TestBeginTxLazy_NoOpRollbackSkipsServerRoundTrip is the Rollback counterpart of the no-op Commit test.
+func TestBeginTxLazy_NoOpRollbackSkipsServerRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	var execSQLs []string
+	tracer := &testTracer{
+		traceQueryStart: func(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+			execSQLs = append(execSQLs, data.SQL)
+			return ctx
+		},
+	}
+
+	ctr := defaultConnTestRunner
+	ctr.CreateConfig = func(ctx context.Context, t testing.TB) *pgx.ConnConfig {
+		config := defaultConnTestRunner.CreateConfig(ctx, t)
+		config.Tracer = tracer
+		return config
+	}
+
+	pgxtest.RunWithQueryExecModes(context.Background(), t, ctr, nil, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		execSQLs = nil
+
+		tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, Lazy: true})
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback(ctx))
+
+		require.Empty(t, execSQLs, "expected zero server-side statements; got %v", execSQLs)
+	})
+}
+
+// TestBeginTxLazy_TransactionStateIsCorrect drives an end-to-end Lazy transaction through a mix of batch and
+// non-batch operations to confirm the effective isolation level matches what BEGIN ISOLATION LEVEL specified, and
+// the writes actually commit.
+func TestBeginTxLazy_TransactionStateIsCorrect(t *testing.T) {
+	t.Parallel()
+
+	conn := mustConnectString(t, os.Getenv("PGX_TEST_DATABASE"))
+	defer closeConn(t, conn)
+
+	pgxtest.SkipCockroachDB(t, conn, "Server always uses SERIALIZABLE isolation regardless of session setting")
+
+	_, err := conn.Exec(context.Background(), `create temporary table foo(id integer unique)`)
+	require.NoError(t, err)
+
+	tx, err := conn.BeginTx(context.Background(), pgx.TxOptions{IsoLevel: pgx.RepeatableRead, Lazy: true})
+	require.NoError(t, err)
+	defer tx.Rollback(context.Background())
+
+	_, err = tx.Exec(context.Background(), "insert into foo(id) values (1)")
+	require.NoError(t, err)
+
+	var level pgx.TxIsoLevel
+	require.NoError(t, tx.QueryRow(context.Background(), "select current_setting('transaction_isolation')").Scan(&level))
+	require.Equal(t, pgx.RepeatableRead, level)
+
+	batch := &pgx.Batch{}
+	batch.Queue("insert into foo(id) values (2)")
+	batch.Queue("insert into foo(id) values (3)")
+	require.NoError(t, tx.SendBatch(context.Background(), batch).Close())
+
+	require.NoError(t, tx.Commit(context.Background()))
+
+	var n int64
+	require.NoError(t, conn.QueryRow(context.Background(), "select count(*) from foo").Scan(&n))
+	require.EqualValues(t, 3, n)
+}
+
+// TestBeginTxLazy_BatchCallbacksRunAgainstUserQueries verifies that prepending BEGIN to the user's batch does not
+// shift the binding between *QueuedQuery pointers and their .Fn callbacks. The callbacks must still fire against the
+// rows from the user's original queries, not against BEGIN's result.
+func TestBeginTxLazy_BatchCallbacksRunAgainstUserQueries(t *testing.T) {
+	t.Parallel()
+
+	conn := mustConnectString(t, os.Getenv("PGX_TEST_DATABASE"))
+	defer closeConn(t, conn)
+
+	tx, err := conn.BeginTx(context.Background(), pgx.TxOptions{Lazy: true})
+	require.NoError(t, err)
+	defer tx.Rollback(context.Background())
+
+	batch := &pgx.Batch{}
+	var got1, got2 int
+	batch.Queue("select 11").QueryRow(func(row pgx.Row) error { return row.Scan(&got1) })
+	batch.Queue("select 22").QueryRow(func(row pgx.Row) error { return row.Scan(&got2) })
+
+	require.NoError(t, tx.SendBatch(context.Background(), batch).Close())
+	require.Equal(t, 11, got1)
+	require.Equal(t, 22, got2)
+
+	require.NoError(t, tx.Commit(context.Background()))
+}

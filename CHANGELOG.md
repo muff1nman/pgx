@@ -1,3 +1,7 @@
+# Unreleased
+
+* Add `TxOptions.Lazy` to defer `BEGIN` until the first operation on the returned `Tx`. `BEGIN` is queued onto the first `SendBatch` (pipelined with the user's first query in a single round-trip) or sent inline before the first non-batch `Exec`/`Query`/`QueryRow`. A no-op transaction (Commit/Rollback with no prior operation) skips the server-side `BEGIN`/`COMMIT`/`ROLLBACK` round-trips entirely. Useful for high-latency connections where the `BEGIN` round-trip is dead lock-hold time. Closes #1667.
+
 # 5.9.2 (April 18, 2026)
 
 Fix SQL Injection via placeholder confusion with dollar quoted string literals (GHSA-j88v-2chj-qfwx)

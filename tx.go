@@ -49,6 +49,23 @@ type TxOptions struct {
 	BeginQuery string
 	// CommitQuery is the SQL query that will be executed to commit the transaction.
 	CommitQuery string
+
+	// Lazy defers the BEGIN until the first operation on the returned Tx. BEGIN is queued onto the first SendBatch
+	// (pipelined with the user's first query as part of a single network round-trip), or sent inline as a standalone
+	// Exec before the first Exec/Query/QueryRow/Begin (nested savepoint)/Prepare/CopyFrom. Saves one round-trip on
+	// the transaction's critical path against high-latency connections, where the BEGIN round-trip is otherwise dead
+	// lock-hold time.
+	//
+	// Behavioral notes when Lazy is true:
+	//   - BeginTx returns a *dbTx without contacting the server. A BEGIN failure surfaces at the first operation on
+	//     the Tx rather than from BeginTx itself.
+	//   - If Commit or Rollback is called without any prior operation, the Tx is closed locally without sending
+	//     COMMIT/ROLLBACK to the server, since no server-side transaction state was ever established.
+	//   - SendBatch with Lazy=true mutates the caller's *Batch by prepending a BEGIN QueuedQuery to b.QueuedQueries
+	//     on the first call. The user's own *QueuedQuery pointers (and their callbacks) remain valid; only their
+	//     index in b.QueuedQueries shifts by one.
+	//   - Tracers observe BEGIN as either the first batch query (pipelined path) or a standalone Exec (inline path).
+	Lazy bool
 }
 
 var emptyTxOptions TxOptions
@@ -97,7 +114,19 @@ func (c *Conn) Begin(ctx context.Context) (Tx, error) {
 
 // BeginTx starts a transaction with txOptions determining the transaction mode. Unlike [database/sql], the context only
 // affects the begin command. i.e. there is no auto-rollback on context cancellation.
+//
+// When txOptions.Lazy is true, BeginTx does not contact the server. BEGIN is instead queued onto the first SendBatch
+// or sent inline before the first Exec/Query/QueryRow on the returned Tx, saving one round-trip on the transaction's
+// critical path. A BEGIN failure surfaces at the first operation rather than from BeginTx itself.
 func (c *Conn) BeginTx(ctx context.Context, txOptions TxOptions) (Tx, error) {
+	if txOptions.Lazy {
+		return &dbTx{
+			conn:         c,
+			commitQuery:  txOptions.CommitQuery,
+			lazyBeginSQL: txOptions.beginSQL(),
+		}, nil
+	}
+
 	_, err := c.Exec(ctx, txOptions.beginSQL())
 	if err != nil {
 		// begin should never fail unless there is an underlying connection issue or
@@ -159,12 +188,35 @@ type dbTx struct {
 	savepointNum int64
 	closed       bool
 	commitQuery  string
+
+	// lazyBeginSQL is set when TxOptions.Lazy was true at BeginTx and BEGIN has not yet been sent. It is cleared as
+	// soon as BEGIN is queued onto a batch or executed inline. While non-empty, no server-side transaction state
+	// exists for this Tx.
+	lazyBeginSQL string
+}
+
+// ensureBegin sends a deferred BEGIN as a standalone Exec if one is still pending. It is a no-op when the Tx was
+// begun eagerly, when BEGIN has already been queued onto a previous SendBatch, or when no BEGIN was deferred.
+func (tx *dbTx) ensureBegin(ctx context.Context) error {
+	if tx.lazyBeginSQL == "" {
+		return nil
+	}
+	sql := tx.lazyBeginSQL
+	tx.lazyBeginSQL = ""
+	if _, err := tx.conn.Exec(ctx, sql); err != nil {
+		tx.conn.die()
+		return err
+	}
+	return nil
 }
 
 // Begin starts a pseudo nested transaction implemented with a savepoint.
 func (tx *dbTx) Begin(ctx context.Context) (Tx, error) {
 	if tx.closed {
 		return nil, ErrTxClosed
+	}
+	if err := tx.ensureBegin(ctx); err != nil {
+		return nil, err
 	}
 
 	tx.savepointNum++
@@ -180,6 +232,12 @@ func (tx *dbTx) Begin(ctx context.Context) (Tx, error) {
 func (tx *dbTx) Commit(ctx context.Context) error {
 	if tx.closed {
 		return ErrTxClosed
+	}
+	if tx.lazyBeginSQL != "" {
+		// No server-side transaction state was ever established; nothing to commit.
+		tx.lazyBeginSQL = ""
+		tx.closed = true
+		return nil
 	}
 
 	commandSQL := "commit"
@@ -210,6 +268,12 @@ func (tx *dbTx) Rollback(ctx context.Context) error {
 	if tx.closed {
 		return ErrTxClosed
 	}
+	if tx.lazyBeginSQL != "" {
+		// No server-side transaction state was ever established; nothing to roll back.
+		tx.lazyBeginSQL = ""
+		tx.closed = true
+		return nil
+	}
 
 	_, err := tx.conn.Exec(ctx, "rollback")
 	tx.closed = true
@@ -227,6 +291,9 @@ func (tx *dbTx) Exec(ctx context.Context, sql string, arguments ...any) (command
 	if tx.closed {
 		return pgconn.CommandTag{}, ErrTxClosed
 	}
+	if err := tx.ensureBegin(ctx); err != nil {
+		return pgconn.CommandTag{}, err
+	}
 
 	return tx.conn.Exec(ctx, sql, arguments...)
 }
@@ -235,6 +302,9 @@ func (tx *dbTx) Exec(ctx context.Context, sql string, arguments ...any) (command
 func (tx *dbTx) Prepare(ctx context.Context, name, sql string) (*pgconn.StatementDescription, error) {
 	if tx.closed {
 		return nil, ErrTxClosed
+	}
+	if err := tx.ensureBegin(ctx); err != nil {
+		return nil, err
 	}
 
 	return tx.conn.Prepare(ctx, name, sql)
@@ -245,6 +315,9 @@ func (tx *dbTx) Query(ctx context.Context, sql string, args ...any) (Rows, error
 	if tx.closed {
 		// Because checking for errors can be deferred to the *Rows, build one with the error
 		err := ErrTxClosed
+		return &baseRows{closed: true, err: err}, err
+	}
+	if err := tx.ensureBegin(ctx); err != nil {
 		return &baseRows{closed: true, err: err}, err
 	}
 
@@ -262,14 +335,24 @@ func (tx *dbTx) CopyFrom(ctx context.Context, tableName Identifier, columnNames 
 	if tx.closed {
 		return 0, ErrTxClosed
 	}
+	if err := tx.ensureBegin(ctx); err != nil {
+		return 0, err
+	}
 
 	return tx.conn.CopyFrom(ctx, tableName, columnNames, rowSrc)
 }
 
-// SendBatch delegates to the underlying *Conn
+// SendBatch delegates to the underlying *Conn. When the Tx was begun with TxOptions.Lazy and BEGIN has not yet been
+// sent, BEGIN is prepended to b.QueuedQueries so it pipelines with the user's first query in a single
+// network round-trip. The user's existing *QueuedQuery pointers and their callbacks remain valid; only their index
+// in b.QueuedQueries shifts by one.
 func (tx *dbTx) SendBatch(ctx context.Context, b *Batch) BatchResults {
 	if tx.closed {
 		return &batchResults{err: ErrTxClosed}
+	}
+	if tx.lazyBeginSQL != "" {
+		b.QueuedQueries = append([]*QueuedQuery{{SQL: tx.lazyBeginSQL}}, b.QueuedQueries...)
+		tx.lazyBeginSQL = ""
 	}
 
 	return tx.conn.SendBatch(ctx, b)
